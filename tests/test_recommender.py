@@ -1,4 +1,6 @@
-from src.recommender import Song, UserProfile, Recommender
+import pytest
+
+from src.recommender import Song, UserProfile, Recommender, score_song, recommend_songs
 
 def make_small_recommender() -> Recommender:
     songs = [
@@ -44,6 +46,90 @@ def test_recommend_returns_songs_sorted_by_score():
     # Starter expectation: the pop, happy, high energy song should score higher
     assert results[0].genre == "pop"
     assert results[0].mood == "happy"
+
+
+def test_recommend_ranks_by_score_not_list_order():
+    # Put the lofi song first so returning songs in list order would fail.
+    rec = make_small_recommender()
+    rec.songs.reverse()
+    user = UserProfile(
+        favorite_genre="pop",
+        favorite_mood="happy",
+        target_energy=0.8,
+        likes_acoustic=False,
+    )
+    results = rec.recommend(user, k=2)
+
+    assert results[0].title == "Test Pop Track"
+    assert results[1].title == "Chill Lofi Loop"
+
+
+def test_recommend_prefers_closer_energy_not_higher():
+    # Neither song matches (or is similar to) metal/aggressive, so only energy decides.
+    # The pop song (0.8) has higher energy, but the lofi song (0.4) is closer.
+    rec = make_small_recommender()
+    user = UserProfile(
+        favorite_genre="metal",
+        favorite_mood="aggressive",
+        target_energy=0.4,
+        likes_acoustic=True,
+    )
+    results = rec.recommend(user, k=1)
+
+    assert results[0].title == "Chill Lofi Loop"
+
+
+def test_mood_and_energy_beat_genre_only_match():
+    # A pop fan who wants calm music should get the chill song, not the
+    # high-energy pop song that only matches on genre.
+    rec = make_small_recommender()
+    user = UserProfile(
+        favorite_genre="pop",
+        favorite_mood="chill",
+        target_energy=0.4,
+        likes_acoustic=False,
+    )
+    results = rec.recommend(user, k=1)
+
+    assert results[0].title == "Chill Lofi Loop"
+
+
+def test_labels_ignore_case_spaces_and_hyphens():
+    song = {"genre": "hip-hop", "mood": "happy", "energy": 0.8}
+    clean, _ = score_song({"genre": "hip-hop", "mood": "happy", "energy": 0.8}, song)
+    messy, _ = score_song({"genre": " HipHop ", "mood": "Happy ", "energy": 0.8}, song)
+
+    assert messy == pytest.approx(clean)
+
+
+def test_similar_genre_and_mood_get_partial_credit():
+    song = {"genre": "indie pop", "mood": "playful", "energy": 0.8}
+    exact, _ = score_song({"genre": "indie pop", "mood": "playful", "energy": 0.8}, song)
+    similar, _ = score_song({"genre": "pop", "mood": "happy", "energy": 0.8}, song)
+    unrelated, _ = score_song({"genre": "metal", "mood": "sad", "energy": 0.8}, song)
+
+    assert exact > similar > unrelated
+
+
+@pytest.mark.parametrize(
+    "prefs",
+    [
+        {"genre": "pop", "mood": "happy", "energy": 5},       # out of range
+        {"genre": "pop", "mood": "happy", "energy": -0.1},    # out of range
+        {"genre": "pop", "mood": "happy", "energy": "loud"},  # not a number
+        {"genre": "pop", "mood": "happy"},                    # missing energy
+        {"genre": "  ", "mood": "happy", "energy": 0.5},      # blank genre
+    ],
+)
+def test_invalid_profiles_raise_value_error(prefs):
+    with pytest.raises(ValueError):
+        recommend_songs(prefs, [], k=1)
+
+
+@pytest.mark.parametrize("k", [0, -1, 2.5])
+def test_invalid_k_raises_value_error(k):
+    with pytest.raises(ValueError):
+        recommend_songs({"genre": "pop", "mood": "happy", "energy": 0.5}, [], k=k)
 
 
 def test_explain_recommendation_returns_non_empty_string():
