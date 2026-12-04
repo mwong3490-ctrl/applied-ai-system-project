@@ -69,6 +69,46 @@ python src/main.py
 
 To try a different taste profile, edit `user_prefs` in `src/main.py`.
 
+### Ask a question (retrieval-augmented answers)
+
+`--ask` lets you ask in plain English. The program first **retrieves** the best-matching songs from `data/songs.csv` with the scorer above, then asks Claude to answer using **only those songs**.
+
+1. Get an API key from https://platform.claude.com and set it for your terminal:
+
+   ```bash
+   export ANTHROPIC_API_KEY="sk-ant-..."       # Mac or Linux
+   $env:ANTHROPIC_API_KEY = "sk-ant-..."       # Windows PowerShell
+   ```
+
+2. Ask a question from the project's top folder:
+
+   ```bash
+   python src/main.py --ask "some chill lofi for studying"
+   python src/main.py --ask "something upbeat" --genre pop --energy 0.8 --k 3
+   python src/main.py --ask "rock with energy 0.7" --offline
+   ```
+
+| Option | What it does |
+|---|---|
+| `--genre`, `--mood`, `--energy` | Override what was read from the question |
+| `--k` | How many songs to retrieve (1–10, default 5) |
+| `--offline` | Skip Claude and print the answer built from the retrieved songs |
+| `--verbose` | Print the full log to the console as well |
+
+Without an API key the program still works. It prints the retrieved songs as the answer and says why.
+
+**How it works** ([src/rag.py](src/rag.py)):
+
+1. **Check the question.** Empty questions and questions over 500 characters are rejected. Control characters are removed.
+2. **Read the profile.** Keyword rules turn the question into a genre, mood and energy ("chill lofi for studying" becomes lofi / chill / 0.25). Anything not mentioned uses a default (pop / happy / 0.5). The same question always gives the same profile.
+3. **Retrieve.** `recommend_songs()` picks the top k songs.
+4. **Generate.** Claude (`claude-opus-5-5`, set in `DEFAULT_MODEL`; override with the `RAG_MODEL` environment variable) gets the retrieved songs and the question. It is told to recommend only those songs and to say so if none fit.
+5. **Check the answer.** If Claude names a catalog song that was not retrieved, the answer is thrown out. The program also falls back to the retrieved list when there is no API key, the request fails, Claude declines, or Claude returns no text. An answer cut off at the token limit is shown with a warning.
+
+**Logging.** Every run adds lines to `logs/rag.log`: the profile read from the question, the retrieved song IDs and scores, the model, latency, token counts, the request ID, and whether the grounding check passed or why the fallback was used. The `logs/` folder is in `.gitignore`.
+
+**Reproducibility.** Dependency versions are pinned in `requirements.txt`, and the model ID is fixed. Steps 1–3 and the fallback answer are deterministic. Claude's wording can still differ between runs, so use `--offline` when you need identical output, and check `logs/rag.log` to see exactly what Claude was given.
+
 ### Running Tests
 
 Run the tests with:
@@ -78,6 +118,8 @@ pytest
 ```
 
 The tests in `tests/test_recommender.py` check that songs are ranked by score, that closer energy beats higher energy, that mood + energy can beat a genre-only match, that similar labels get partial credit, and that invalid profiles are rejected.
+
+The tests in `tests/test_rag.py` use a fake Claude client, so they need no API key or network. They cover question parsing, input checks, retrieval, the grounding check, and each fallback path (no key, API error, refusal, cut-off answer).
 
 ---
 

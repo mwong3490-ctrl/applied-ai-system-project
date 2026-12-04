@@ -1,14 +1,17 @@
 """
 Command line runner for the Music Recommender Simulation.
 
-This file helps you quickly run and test your recommender.
+    python src/main.py                         # ranked list for the default profile
+    python src/main.py --ask "chill lofi for studying"
+    python src/main.py --ask "something upbeat" --genre pop --energy 0.8 --k 3
+    python src/main.py --ask "..." --offline   # no API call, deterministic answer
 
-You will implement the functions in recommender.py:
-- load_songs
-- score_song
-- recommend_songs
+--ask retrieves matching songs from data/songs.csv, then asks Claude to answer
+using only those songs (see src/rag.py). Every run is logged to logs/rag.log.
 """
 
+import argparse
+import sys
 import textwrap
 
 from recommender import (
@@ -68,7 +71,54 @@ def print_recommendation(rank: int, song: dict, score: float, reasons: list, exp
     print("-" * WIDTH)
 
 
-def main() -> None:
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Music Recommender Simulation")
+    parser.add_argument("--ask", metavar="QUESTION", help="ask a question answered from retrieved songs")
+    parser.add_argument("--genre", help="override the genre parsed from the question")
+    parser.add_argument("--mood", help="override the mood parsed from the question")
+    parser.add_argument("--energy", type=float, help="override the energy (0 to 1) parsed from the question")
+    parser.add_argument("--k", type=int, default=5, help="number of songs to retrieve (1-10, default 5)")
+    parser.add_argument("--offline", action="store_true", help="skip Claude and print the deterministic answer")
+    parser.add_argument("--verbose", action="store_true", help="also print the log to the console")
+    return parser.parse_args(argv)
+
+
+def run_ask(args: argparse.Namespace) -> int:
+    from rag import answer_question, setup_logging
+
+    setup_logging(verbose=args.verbose)
+    overrides = {key: getattr(args, key) for key in ("genre", "mood", "energy") if getattr(args, key) is not None}
+    try:
+        result = answer_question(args.ask, prefs=overrides, k=args.k, offline=args.offline)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    prefs = result.prefs
+    print()
+    print("=" * WIDTH)
+    print(" ASK THE RECOMMENDER".center(WIDTH))
+    print("=" * WIDTH)
+    print(f" Question: {args.ask}")
+    print(f" Profile:  genre = {prefs['genre']}  |  mood = {prefs['mood']}  |  energy = {prefs['energy']:.2f}")
+    print(" Retrieved: " + ", ".join(f"{r['title']} ({r['score']:.2f})" for r in result.retrieved))
+    print("-" * WIDTH)
+    for paragraph in result.answer.splitlines():
+        print(textwrap.fill(paragraph, width=WIDTH) if paragraph.strip() else "")
+    print("-" * WIDTH)
+    source = "Claude" if result.source == "claude" else f"fallback ({result.reason})"
+    print(f" Answered by: {source}")
+    for warning in result.warnings:
+        print(f" Warning: {warning}")
+    print(" Log: logs/rag.log")
+    return 0
+
+
+def main(argv=None) -> None:
+    args = parse_args(argv)
+    if args.ask is not None:
+        sys.exit(run_ask(args))
+
     songs = load_songs("data/songs.csv")
 
     # Starter example profile
