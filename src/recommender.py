@@ -150,19 +150,34 @@ def validate_prefs(user_prefs: Dict) -> Dict:
     if missing:
         raise ValueError(f"User profile is missing: {', '.join(missing)}")
 
-    genre = str(user_prefs["genre"]).strip()
-    mood = str(user_prefs["mood"]).strip()
-    if not genre or not mood:
-        raise ValueError("Genre and mood must not be empty")
+    # None means the user didn't give this detail, so it won't be scored.
+    genre, mood, energy = user_prefs["genre"], user_prefs["mood"], user_prefs["energy"]
+    if genre is not None:
+        genre = str(genre).strip()
+    if mood is not None:
+        mood = str(mood).strip()
+    if genre == "" or mood == "":
+        raise ValueError("Genre and mood must not be empty (use None if not given)")
 
-    try:
-        energy = float(user_prefs["energy"])
-    except (TypeError, ValueError):
-        raise ValueError(f"Energy must be a number, got {user_prefs['energy']!r}") from None
-    if not 0.0 <= energy <= 1.0:
-        raise ValueError(f"Energy must be between 0 and 1, got {energy}")
+    if energy is not None:
+        try:
+            energy = float(energy)
+        except (TypeError, ValueError):
+            raise ValueError(f"Energy must be a number, got {user_prefs['energy']!r}") from None
+        if not 0.0 <= energy <= 1.0:
+            raise ValueError(f"Energy must be between 0 and 1, got {energy}")
 
     return {"genre": genre, "mood": mood, "energy": energy}
+
+
+def max_score(user_prefs: Dict) -> float:
+    """The highest score possible for this profile: only given details earn points."""
+    prefs = validate_prefs(user_prefs)
+    return (
+        (GENRE_POINTS if prefs["genre"] is not None else 0.0)
+        + (MOOD_POINTS if prefs["mood"] is not None else 0.0)
+        + (ENERGY_POINTS if prefs["energy"] is not None else 0.0)
+    )
 
 
 def validate_k(k: int) -> int:
@@ -181,6 +196,7 @@ def energy_similarity(song_energy: float, target_energy: float) -> float:
 def score_song(user_prefs: Dict, song: Dict) -> Tuple[float, List[str]]:
     """
     Scores a single song against user preferences.
+    Details set to None were not given by the user and earn no points for any song.
     Required by recommend_songs() and src/main.py
     """
     prefs = validate_prefs(user_prefs)
@@ -188,31 +204,34 @@ def score_song(user_prefs: Dict, song: Dict) -> Tuple[float, List[str]]:
     reasons = []
 
     # Genre: full points for an exact match, partial points for a similar genre.
-    genre_level = match_level(prefs["genre"], song["genre"], GENRE_FAMILIES)
-    if genre_level == "exact":
-        score += GENRE_POINTS
-        reasons.append(f"genre match: {song['genre']} (+{GENRE_POINTS:.2f})")
-    elif genre_level == "similar":
-        points = GENRE_POINTS * PARTIAL_CREDIT
-        score += points
-        reasons.append(f"similar genre: {song['genre']} ~ {prefs['genre']} (+{points:.2f})")
+    if prefs["genre"] is not None:
+        genre_level = match_level(prefs["genre"], song["genre"], GENRE_FAMILIES)
+        if genre_level == "exact":
+            score += GENRE_POINTS
+            reasons.append(f"genre match: {song['genre']} (+{GENRE_POINTS:.2f})")
+        elif genre_level == "similar":
+            points = GENRE_POINTS * PARTIAL_CREDIT
+            score += points
+            reasons.append(f"similar genre: {song['genre']} ~ {prefs['genre']} (+{points:.2f})")
 
     # Mood: full points for an exact match, partial points for a similar mood.
-    mood_level = match_level(prefs["mood"], song["mood"], MOOD_FAMILIES)
-    if mood_level == "exact":
-        score += MOOD_POINTS
-        reasons.append(f"mood match: {song['mood']} (+{MOOD_POINTS:.2f})")
-    elif mood_level == "similar":
-        points = MOOD_POINTS * PARTIAL_CREDIT
-        score += points
-        reasons.append(f"similar mood: {song['mood']} ~ {prefs['mood']} (+{points:.2f})")
+    if prefs["mood"] is not None:
+        mood_level = match_level(prefs["mood"], song["mood"], MOOD_FAMILIES)
+        if mood_level == "exact":
+            score += MOOD_POINTS
+            reasons.append(f"mood match: {song['mood']} (+{MOOD_POINTS:.2f})")
+        elif mood_level == "similar":
+            points = MOOD_POINTS * PARTIAL_CREDIT
+            score += points
+            reasons.append(f"similar mood: {song['mood']} ~ {prefs['mood']} (+{points:.2f})")
 
     # Energy: reward closeness to the target, not higher values.
-    energy_points = ENERGY_POINTS * energy_similarity(song["energy"], prefs["energy"])
-    score += energy_points
-    reasons.append(
-        f"energy {song['energy']:.2f} vs target {prefs['energy']:.2f} (+{energy_points:.2f})"
-    )
+    if prefs["energy"] is not None:
+        energy_points = ENERGY_POINTS * energy_similarity(song["energy"], prefs["energy"])
+        score += energy_points
+        reasons.append(
+            f"energy {song['energy']:.2f} vs target {prefs['energy']:.2f} (+{energy_points:.2f})"
+        )
 
     return score, reasons
 
@@ -234,35 +253,43 @@ def describe_energy(song_energy: float, target_energy: float) -> str:
 def explain_song(user_prefs: Dict, song: Dict) -> str:
     """Builds a plain-language sentence explaining why a song was recommended."""
     prefs = validate_prefs(user_prefs)
-    genre_level = match_level(prefs["genre"], song["genre"], GENRE_FAMILIES)
-    mood_level = match_level(prefs["mood"], song["mood"], MOOD_FAMILIES)
-    energy_text = describe_energy(song["energy"], prefs["energy"])
+    given = {kind for kind in ("genre", "mood", "energy") if prefs[kind] is not None}
+    if not given:
+        return "No genre, mood, or energy was given, so this song wasn't ranked on anything."
+
+    genre_level = match_level(prefs["genre"], song["genre"], GENRE_FAMILIES) if "genre" in given else None
+    mood_level = match_level(prefs["mood"], song["mood"], MOOD_FAMILIES) if "mood" in given else None
+    energy_text = describe_energy(song["energy"], prefs["energy"]) if "energy" in given else None
 
     if genre_level == "none" and mood_level == "none":
-        return (
-            f"It doesn't match your favorite genre or mood (it's {song['genre']}, {song['mood']}), "
-            f"so it's ranked mainly on energy: {energy_text}."
-        )
+        tail = f", so it's ranked mainly on energy: {energy_text}." if energy_text else "."
+        return f"It doesn't match your favorite genre or mood (it's {song['genre']}, {song['mood']}){tail}"
 
     positives, negatives = [], []
     if genre_level == "exact":
         positives.append(f"it's {song['genre']}, your favorite genre")
     elif genre_level == "similar":
         positives.append(f"it's {song['genre']}, which is similar to your favorite genre, {prefs['genre']}")
-    else:
+    elif genre_level == "none":
         negatives.append(f"it's {song['genre']} rather than {prefs['genre']}")
 
     if mood_level == "exact":
         positives.append(f"it has the {song['mood']} mood you're looking for")
     elif mood_level == "similar":
         positives.append(f"its {song['mood']} mood is close to the {prefs['mood']} mood you asked for")
-    else:
+    elif mood_level == "none":
         negatives.append(f"its mood is {song['mood']} rather than {prefs['mood']}")
 
-    parts = positives + [energy_text]
-    sentence = ", ".join(parts[:-1]) + ", and " + parts[-1] + "."
-    if negatives:
-        sentence += " But " + " and ".join(negatives) + "."
+    parts = positives + ([energy_text] if energy_text else [])
+    if not parts:
+        sentence = " and ".join(negatives) + "."
+    else:
+        if len(parts) == 1:
+            sentence = parts[0] + "."
+        else:
+            sentence = ", ".join(parts[:-1]) + ", and " + parts[-1] + "."
+        if negatives:
+            sentence += " But " + " and ".join(negatives) + "."
     return sentence[0].upper() + sentence[1:]
 
 

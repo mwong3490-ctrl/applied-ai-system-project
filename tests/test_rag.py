@@ -56,10 +56,28 @@ def test_parse_question_reads_explicit_energy():
     assert prefs["energy"] == 0.7
 
 
-def test_parse_question_uses_defaults_when_nothing_matches():
+def test_parse_question_leaves_unstated_details_empty():
     prefs, inferred = parse_question("surprise me", SONGS)
     assert not any(inferred.values())
-    assert prefs["genre"] == "pop"
+    assert prefs == {"genre": None, "mood": None, "energy": None}
+
+
+def test_unstated_genre_does_not_favor_pop():
+    # Before: genre defaulted to pop, so happy pop Sunrise City beat the blues song.
+    result = answer_question("something sad", songs=SONGS, offline=True)
+    assert result.prefs["genre"] is None
+    # The three sad-family songs tie at the top; pop songs no longer get free points.
+    assert {r["title"] for r in result.retrieved[:3]} == {"Night Drive Loop", "Porch Light Letters", "Rainwater Blues"}
+    assert "Sunrise City" not in [r["title"] for r in result.retrieved[:3]]
+    assert "/1.00" in result.answer  # scored out of mood points only
+
+
+def test_question_with_no_details_asks_to_clarify():
+    client = FakeClient(text="should not be called")
+    result = answer_question("music for a rainy day", songs=SONGS, client=client)
+    assert result.retrieved == []
+    assert "couldn't tell" in result.answer
+    assert client.calls == []
 
 
 def test_parse_question_is_deterministic():
@@ -158,3 +176,25 @@ def test_truncated_answer_is_flagged():
     result = answer_question("happy pop", songs=SONGS, client=client)
     assert result.source == "claude"
     assert result.warnings
+
+
+def test_zero_score_songs_are_dropped():
+    # Only Velvet Hours is romantic; the other songs earn no points at all.
+    result = answer_question("something romantic", songs=SONGS, offline=True)
+    assert [r["title"] for r in result.retrieved] == ["Velvet Hours"]
+    assert "Sunrise City" not in result.answer
+
+
+def test_no_matching_songs_skips_claude():
+    client = FakeClient(text="should not be called")
+    result = answer_question("music please", prefs={"genre": "polka"}, songs=SONGS, client=client)
+    assert result.retrieved == []
+    assert result.reason == "no songs matched any detail of the request"
+    assert "No songs in the catalog match" in result.answer
+    assert client.calls == []
+
+
+def test_energy_keeps_full_list():
+    # Every song earns some energy points, so a full profile still returns k songs.
+    result = answer_question("happy pop with energy 0.8", songs=SONGS, offline=True)
+    assert len(result.retrieved) == 5

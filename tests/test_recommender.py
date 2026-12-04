@@ -1,6 +1,6 @@
 import pytest
 
-from src.recommender import Song, UserProfile, Recommender, score_song, recommend_songs
+from src.recommender import Song, UserProfile, Recommender, score_song, recommend_songs, explain_song, max_score
 
 def make_small_recommender() -> Recommender:
     songs = [
@@ -145,3 +145,33 @@ def test_explain_recommendation_returns_non_empty_string():
     explanation = rec.explain_recommendation(user, song)
     assert isinstance(explanation, str)
     assert explanation.strip() != ""
+
+
+# --- details the user didn't give (None) are not scored ---------------------
+
+def test_missing_details_earn_no_points():
+    song = {"genre": "pop", "mood": "happy", "energy": 0.8}
+    score, reasons = score_song({"genre": None, "mood": "happy", "energy": None}, song)
+    assert score == 1.0
+    assert reasons == ["mood match: happy (+1.00)"]
+
+
+def test_none_genre_does_not_favor_any_genre():
+    songs = [
+        {"id": 1, "title": "Pop", "artist": "a", "genre": "pop", "mood": "happy", "energy": 0.8},
+        {"id": 2, "title": "Blues", "artist": "b", "genre": "blues", "mood": "sad", "energy": 0.4},
+    ]
+    top = recommend_songs({"genre": None, "mood": "sad", "energy": None}, songs, k=1)
+    assert top[0][0]["title"] == "Blues"
+
+
+def test_explanation_skips_missing_details():
+    song = {"genre": "blues", "mood": "melancholic", "energy": 0.38}
+    text = explain_song({"genre": None, "mood": "sad", "energy": None}, song)
+    assert text == "Its melancholic mood is close to the sad mood you asked for."
+    assert "genre" not in text and "energy" not in text
+
+
+def test_max_score_counts_only_given_details():
+    assert max_score({"genre": "pop", "mood": "happy", "energy": 0.5}) == 4.5
+    assert max_score({"genre": None, "mood": "sad", "energy": None}) == 1.0

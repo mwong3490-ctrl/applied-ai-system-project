@@ -22,12 +22,12 @@ from typing import Dict, List, Optional, Tuple
 try:  # imported as part of the package (tests: `from src.rag import ...`)
     from .recommender import (
         GENRE_FAMILIES, MOOD_FAMILIES, load_songs, normalize_label,
-        recommend_songs, validate_k, validate_prefs,
+        max_score, recommend_songs, validate_k, validate_prefs,
     )
 except ImportError:  # run as a script from src/ (python src/main.py)
     from recommender import (
         GENRE_FAMILIES, MOOD_FAMILIES, load_songs, normalize_label,
-        recommend_songs, validate_k, validate_prefs,
+        max_score, recommend_songs, validate_k, validate_prefs,
     )
 
 logger = logging.getLogger("rag")
@@ -36,7 +36,8 @@ logger = logging.getLogger("rag")
 DEFAULT_MODEL = "claude-opus-5-5"
 MAX_QUESTION_CHARS = 500
 MAX_K = 10
-DEFAULT_PREFS = {"genre": "pop", "mood": "happy", "energy": 0.5}
+# Songs scoring below this match nothing the user asked for (they'd show as 0.00).
+MIN_SCORE = 0.005
 
 # Words that hint at an energy level, checked in this order.
 ENERGY_HINTS = [
@@ -112,8 +113,8 @@ def _first_match(phrases: List[str], vocabulary: List[str]) -> Optional[str]:
 def parse_question(question: str, songs: List[Dict]) -> Tuple[Dict, Dict[str, bool]]:
     """
     Turns a free-text question into a taste profile with keyword rules.
-    Returns (prefs, inferred) where inferred says which fields came from the
-    question rather than DEFAULT_PREFS. Deterministic: same input, same output.
+    Returns (prefs, inferred). A detail the question doesn't give is None, so
+    it isn't scored. Deterministic: same input, same output.
     """
     phrases = _phrases(question)
     genres = sorted({s["genre"] for s in songs}) + sorted(g for members in GENRE_FAMILIES.values() for g in members)
@@ -133,33 +134,30 @@ def parse_question(question: str, songs: List[Dict]) -> Tuple[Dict, Dict[str, bo
                 break
 
     inferred = {"genre": genre is not None, "mood": mood is not None, "energy": energy is not None}
-    prefs = {
-        "genre": genre or DEFAULT_PREFS["genre"],
-        "mood": mood or DEFAULT_PREFS["mood"],
-        "energy": energy if energy is not None else DEFAULT_PREFS["energy"],
-    }
+    prefs = {"genre": genre, "mood": mood, "energy": energy}
     return prefs, inferred
 
 
 # ------------------------------------------------------------------ answering
 
-def build_context(hits: List[Tuple[Dict, float, str]]) -> str:
+def build_context(hits: List[Tuple[Dict, float, str]], top: float) -> str:
     lines = []
     for rank, (song, score, why) in enumerate(hits, start=1):
         lines.append(
             f"{rank}. \"{song['title']}\" by {song['artist']} | genre: {song['genre']} | "
-            f"mood: {song['mood']} | energy: {song['energy']:.2f} | score: {score:.2f}/4.50 | why: {why}"
+            f"mood: {song['mood']} | energy: {song['energy']:.2f} | score: {score:.2f}/{top:.2f} | why: {why}"
         )
     return "\n".join(lines)
 
 
-def fallback_answer(hits: List[Tuple[Dict, float, str]]) -> str:
+def fallback_answer(hits: List[Tuple[Dict, float, str]], top: float) -> str:
     """A deterministic answer built only from the retrieved songs."""
     if not hits:
-        return "I couldn't find any songs in the catalog for that request."
+        return ("No songs in the catalog match that request. Try a different genre, mood, "
+                "or energy level.")
     lines = ["Here are the closest matches in the catalog:"]
     for rank, (song, score, why) in enumerate(hits, start=1):
-        lines.append(f"{rank}. {song['title']} by {song['artist']} ({score:.2f}/4.50). {why}")
+        lines.append(f"{rank}. {song['title']} by {song['artist']} ({score:.2f}/{top:.2f}). {why}")
     return "\n".join(lines)
 
 
@@ -209,8 +207,23 @@ def answer_question(
     logger.info("question chars=%d parsed=%s inferred=%s final_prefs=%s",
                 len(question), parsed, inferred, final_prefs)
 
+    # Guardrail: with no genre, mood, or energy, every song would score 0 and
+    # the "matches" would just be the first rows of the CSV. Ask instead.
+    if all(value is None for value in final_prefs.values()):
+        logger.warning("no genre, mood, or energy found; asking the user to clarify")
+        return RagResult(
+            "I couldn't tell what kind of song you want. Try naming a genre (like lofi or rock), "
+            "a mood (like happy or sad), or an energy level (like calm or high energy).",
+            "fallback", final_prefs, [], "no genre, mood, or energy in the question",
+        )
+
     # Retrieve
-    hits = recommend_songs(final_prefs, songs, k=k)
+    top = max_score(final_prefs)
+    ranked = recommend_songs(final_prefs, songs, k=k)
+    hits = [hit for hit in ranked if hit[1] >= MIN_SCORE]
+    if len(hits) < len(ranked):
+        logger.info("dropped %d songs scoring 0: %s", len(ranked) - len(hits),
+                    [s["title"] for s, sc, _ in ranked if sc < MIN_SCORE])
     retrieved = [{"id": s["id"], "title": s["title"], "artist": s["artist"], "score": round(sc, 2)}
                  for s, sc, _ in hits]
     logger.info("retrieved %s", [(r["id"], r["title"], r["score"]) for r in retrieved])
@@ -219,8 +232,11 @@ def answer_question(
         # Offline mode is a choice, not a problem, so it isn't a warning.
         log = logger.info if reason == "offline mode" else logger.warning
         log("using fallback answer: %s", reason)
-        return RagResult(fallback_answer(hits), "fallback", final_prefs, retrieved, reason, warnings or [])
+        return RagResult(fallback_answer(hits, top), "fallback", final_prefs, retrieved, reason, warnings or [])
 
+    # Guardrail: nothing in the catalog matches, so don't ask Claude to pick from nothing.
+    if not hits:
+        return fallback("no songs matched any detail of the request")
     if offline:
         return fallback("offline mode")
     if client is None:
@@ -234,7 +250,7 @@ def answer_question(
     model = os.environ.get("RAG_MODEL", DEFAULT_MODEL)
     started = time.perf_counter()
     try:
-        response = _call_claude(client, model, question, build_context(hits))
+        response = _call_claude(client, model, question, build_context(hits, top))
     except anthropic.AnthropicError as exc:
         logger.error("Claude request failed: %s: %s", type(exc).__name__, exc)
         return fallback(f"API error ({type(exc).__name__})")
