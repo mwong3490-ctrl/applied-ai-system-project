@@ -198,3 +198,114 @@ def test_energy_keeps_full_list():
     # Every song earns some energy points, so a full profile still returns k songs.
     result = answer_question("happy pop with energy 0.8", songs=SONGS, offline=True)
     assert len(result.retrieved) == 5
+
+
+# --- mood synonyms ---------------------------------------------------------------
+
+@pytest.mark.parametrize("question, mood", [
+    ("relaxing jazz for a coffee shop", "relaxed"),
+    ("lo-fi beats to focus", "focused"),
+    ("something laid back", "relaxed"),
+    ("songs for when I'm depressed", "sad"),
+    ("feeling blue tonight", "sad"),
+    ("an uplifting folk song", "hopeful"),
+    ("cheerful music", "happy"),
+    ("dark synthwave", "moody"),
+    ("motivational hip hop", "confident"),
+    ("something fun", "playful"),
+    ("soothing classical", "peaceful"),
+    ("feel good songs", "happy"),
+    ("Melancholy Blues", "melancholic"),
+])
+def test_everyday_mood_words_are_recognized(question, mood):
+    prefs, inferred = parse_question(question, SONGS)
+    assert inferred["mood"]
+    assert prefs["mood"] == mood
+
+
+@pytest.mark.parametrize("question", ["I love indie pop", "slow down rock", "pop music"])
+def test_common_words_are_not_mistaken_for_moods(question):
+    _, inferred = parse_question(question, SONGS)
+    assert not inferred["mood"]
+
+
+def test_specific_synonym_gets_full_credit():
+    # "relaxing" -> "relaxed" exactly matches Coffee Shop Stories (1.0 mood point).
+    result = answer_question("relaxing jazz", songs=SONGS, offline=True)
+    assert result.prefs["mood"] == "relaxed"
+    assert result.retrieved[0]["title"] == "Coffee Shop Stories"
+    assert "it has the relaxed mood you're looking for" in result.answer
+
+
+def test_mood_override_accepts_synonyms():
+    result = answer_question("some music", prefs={"mood": "relaxing"}, songs=SONGS, offline=True)
+    assert result.prefs["mood"] == "relaxed"
+
+
+# --- negation ----------------------------------------------------------------
+
+from src.rag import find_exclusions  # noqa: E402
+
+
+@pytest.mark.parametrize("question, want, avoid", [
+    ("anything but pop, something chill", {"genre": None, "mood": "chill"}, {"genre": ["pop"], "mood": []}),
+    ("not sad, something happy", {"genre": None, "mood": "happy"}, {"genre": [], "mood": ["sad"]}),
+    ("not pop but rock", {"genre": "rock", "mood": None}, {"genre": ["pop"], "mood": []}),
+    ("I don't like pop I want rock", {"genre": "rock", "mood": None}, {"genre": ["pop"], "mood": []}),
+    ("I don't want anything too sad", {"genre": None, "mood": None}, {"genre": [], "mood": ["sad"]}),
+    ("no metal or punk please", {"genre": None, "mood": None}, {"genre": ["metal", "punk"], "mood": []}),
+    ("not hip hop", {"genre": None, "mood": None}, {"genre": ["hip-hop"], "mood": []}),
+    ("not depressed", {"genre": None, "mood": None}, {"genre": [], "mood": ["sad"]}),
+    ("rock, nothing aggressive", {"genre": "rock", "mood": None}, {"genre": [], "mood": ["aggressive"]}),
+])
+def test_negated_words_become_exclusions(question, want, avoid):
+    prefs, _ = parse_question(question, SONGS)
+    assert {k: prefs[k] for k in want} == want
+    assert find_exclusions(question, SONGS) == avoid
+
+
+def test_nothing_but_means_only():
+    prefs, _ = parse_question("nothing but jazz", SONGS)
+    assert prefs["genre"] == "jazz"
+    assert find_exclusions("nothing but jazz", SONGS) == {"genre": [], "mood": []}
+
+
+def test_negated_energy_word_is_not_used():
+    # "intense" is negated, so it sets neither the mood nor high energy.
+    prefs, _ = parse_question("something not too intense", SONGS)
+    assert prefs["energy"] is None and prefs["mood"] is None
+
+
+def test_excluded_genre_removes_related_names():
+    # Avoiding pop also avoids indie pop; every retrieved song is non-pop.
+    result = answer_question("no pop, I want something happy", songs=SONGS, offline=True)
+    titles = [r["title"] for r in result.retrieved]
+    assert not {"Sunrise City", "Rooftop Lights", "Gym Hero"} & set(titles)
+    assert result.excluded == {"genre": ["pop"], "mood": []}
+
+
+def test_broad_mood_word_excludes_its_family():
+    # "sad" isn't a catalog mood, so it excludes melancholic, moody, and nostalgic songs.
+    result = answer_question("blues but nothing sad", songs=SONGS, offline=True)
+    assert "Rainwater Blues" not in [r["title"] for r in result.retrieved]
+
+
+def test_specific_mood_word_excludes_only_itself():
+    result = answer_question("rock, nothing aggressive", songs=SONGS, offline=True)
+    titles = [r["title"] for r in result.retrieved]
+    assert titles[0] == "Storm Runner"  # intense, not aggressive
+    assert "Iron Tide" not in titles
+
+
+def test_only_exclusions_asks_what_they_do_want():
+    result = answer_question("not sad", songs=SONGS, offline=True)
+    assert result.retrieved == []
+    assert result.answer.startswith("I'll avoid mood sad, but I couldn't tell what you do want.")
+
+
+def test_claude_is_told_what_to_avoid():
+    client = FakeClient(text="Try Spacewalk Thoughts.")
+    answer_question("anything but lofi, something chill", songs=SONGS, client=client)
+    prompt = client.calls[0]["messages"][0]["content"]
+    assert "<avoid>" in prompt and "genre lofi" in prompt
+    assert "Library Rain" not in prompt  # excluded songs never reach Claude

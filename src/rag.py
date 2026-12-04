@@ -21,12 +21,12 @@ from typing import Dict, List, Optional, Tuple
 
 try:  # imported as part of the package (tests: `from src.rag import ...`)
     from .recommender import (
-        GENRE_FAMILIES, MOOD_FAMILIES, load_songs, normalize_label,
+        GENRE_FAMILIES, MOOD_FAMILIES, _family_of, load_songs, normalize_label,
         max_score, recommend_songs, validate_k, validate_prefs,
     )
 except ImportError:  # run as a script from src/ (python src/main.py)
     from recommender import (
-        GENRE_FAMILIES, MOOD_FAMILIES, load_songs, normalize_label,
+        GENRE_FAMILIES, MOOD_FAMILIES, _family_of, load_songs, normalize_label,
         max_score, recommend_songs, validate_k, validate_prefs,
     )
 
@@ -46,6 +46,42 @@ ENERGY_HINTS = [
     (0.55, ["medium", "moderate", "mediumenergy"]),
 ]
 
+# Everyday mood words -> the closest mood the scorer knows. Specific words map
+# to a catalog mood (full credit for that song); general feelings map to a
+# family word like "sad" (partial credit across the family). Two-word phrases
+# are written without the space ("laid back" -> "laidback").
+# Left out on purpose: "love" ("I love pop" isn't a mood) and "down"
+# ("slow down") because they'd misfire too often.
+MOOD_SYNONYMS = {
+    # calm
+    "relaxing": "relaxed", "relax": "relaxed", "laidback": "relaxed", "easygoing": "relaxed",
+    "cozy": "relaxed", "unwind": "relaxed", "unwinding": "relaxed",
+    "serene": "peaceful", "tranquil": "peaceful", "soothing": "peaceful", "peace": "peaceful",
+    "dreamy": "chill", "chilled": "chill", "chillout": "chill", "lowkey": "chill",
+    "focus": "focused", "concentrate": "focused", "concentration": "focused", "productive": "focused",
+    "calming": "calm",
+    # happy
+    "cheerful": "happy", "cheery": "happy", "joy": "happy", "sunny": "happy", "feelgood": "happy",
+    "goodvibes": "happy", "happier": "happy",
+    "fun": "playful", "silly": "playful", "goofy": "playful", "funny": "playful",
+    "uplifting": "hopeful", "inspiring": "hopeful", "inspirational": "hopeful", "optimistic": "hopeful",
+    "excited": "euphoric", "exciting": "euphoric", "ecstatic": "euphoric", "blissful": "euphoric",
+    "breezy": "carefree", "easy": "carefree", "summery": "carefree",
+    # sad
+    "sadness": "sad", "depressed": "sad", "depressing": "sad", "lonely": "sad", "heartbroken": "sad",
+    "heartbreak": "sad", "upset": "sad", "crying": "sad", "cry": "sad", "blue": "sad", "sorrow": "sad",
+    "melancholy": "melancholic",
+    "nostalgia": "nostalgic", "sentimental": "nostalgic", "wistful": "nostalgic", "bittersweet": "nostalgic",
+    "dark": "moody", "brooding": "moody", "atmospheric": "moody",
+    # intense
+    "mad": "angry", "furious": "angry", "rage": "angry",
+    "fierce": "aggressive", "heavy": "aggressive",
+    "motivated": "confident", "motivating": "confident", "motivational": "confident",
+    "empowering": "confident", "swagger": "confident", "bold": "confident",
+    # romantic
+    "romance": "romantic", "sexy": "sensual", "passionate": "romantic",
+}
+
 SYSTEM_PROMPT = """You are a music recommendation assistant for a small catalog.
 
 Rules:
@@ -64,6 +100,7 @@ class RagResult:
     retrieved: List[Dict]             # [{"id", "title", "artist", "score"}]
     reason: Optional[str] = None      # why the fallback was used, if it was
     warnings: List[str] = field(default_factory=list)
+    excluded: Dict[str, List[str]] = field(default_factory=dict)  # what the question said to avoid
 
 
 # ---------------------------------------------------------------- guardrails
@@ -92,36 +129,118 @@ def find_ungrounded_titles(answer: str, retrieved: List[Dict], catalog: List[Dic
 
 # ------------------------------------------------------- question -> profile
 
-def _phrases(text: str) -> List[str]:
-    """Normalized single words and adjacent word pairs, e.g. 'indie pop' -> 'indiepop'."""
-    words = [normalize_label(w) for w in re.findall(r"[a-z0-9&'-]+", text.lower())]
-    words = [w for w in words if w]
-    pairs = [a + b for a, b in zip(words, words[1:])]
+# Negation: a cue word negates the next few words, so "not sad" or "anything
+# but pop" become things to avoid instead of things to look for.
+NEGATION_CUES = {
+    "not", "no", "never", "without", "except", "excluding", "avoid", "hate", "dislike",
+    "nothing", "nor", "neither", "minus", "isn't", "isnt", "don't", "dont", "doesn't",
+    "doesnt", "won't", "wont", "can't", "cant", "aren't", "arent", "shouldn't", "shouldnt",
+}
+# "anything but pop" negates; these words before "but" make it a cue.
+BUT_CUES = {"anything", "everything", "all"}
+# Words that end a negation early: "not sad, something happy", "no pop but rock".
+NEGATION_STOPS = {"but", "instead", "rather", "though", "although", "yet", "so", "i", "i'm", "im",
+                  "something", "just", "only", "maybe", "prefer", "please"}
+NEGATION_WINDOW = 4  # "I don't want anything too sad" -> "sad" is 4 words after "don't"
+
+
+def _split_by_negation(text: str) -> Tuple[List[List[str]], List[List[str]]]:
+    """
+    Splits text into runs of normalized words that are wanted and runs that are
+    negated. Cue words themselves belong to neither. Punctuation ends a run.
+    """
+    tokens = re.findall(r"[a-z0-9&'-]+|[.,;:!?]", text.lower())
+    wanted, negated = [[]], [[]]
+    remaining = 0  # words left in the current negation scope
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+        if tok in ".,;:!?":
+            remaining = 0
+            wanted.append([])
+            negated.append([])
+        elif tok == "nothing" and nxt == "but":
+            # "nothing but jazz" means only jazz: not a negation.
+            remaining = 0
+            i += 1
+        elif tok in NEGATION_CUES or (tok == "but" and i > 0 and tokens[i - 1] in BUT_CUES):
+            remaining = NEGATION_WINDOW
+            negated.append([])
+        elif remaining and tok in NEGATION_STOPS:
+            remaining = 0
+            wanted.append([tok])
+        elif remaining:
+            remaining -= 1
+            negated[-1].append(normalize_label(tok))
+            wanted.append([])  # keep runs separate so pairs never span the boundary
+        else:
+            word = normalize_label(tok)
+            if word:
+                wanted[-1].append(word)
+            negated.append([])
+        i += 1
+    return [r for r in wanted if r], [r for r in negated if r]
+
+
+def _phrases(runs: List[List[str]]) -> List[str]:
+    """Adjacent word pairs, then single words, e.g. 'indie pop' -> 'indiepop'. Pairs never cross runs."""
+    pairs = [a + b for run in runs for a, b in zip(run, run[1:])]
+    words = [w for run in runs for w in run]
     return pairs + words  # pairs first so "indie pop" wins over "pop"
 
 
-def _first_match(phrases: List[str], vocabulary: List[str]) -> Optional[str]:
+def _vocabularies(songs: List[Dict]) -> Tuple[List[str], List[str]]:
+    genres = sorted({s["genre"] for s in songs}) + sorted(g for members in GENRE_FAMILIES.values() for g in members)
+    moods = (sorted({s["mood"] for s in songs}) + sorted(m for members in MOOD_FAMILIES.values() for m in members)
+             + sorted(MOOD_SYNONYMS))
+    return genres, moods
+
+
+def _lookup(vocabulary: List[str]) -> Dict[str, str]:
     lookup = {}
     for v in vocabulary:  # first spelling wins, so put catalog labels first
         lookup.setdefault(normalize_label(v), v)
+    return lookup
+
+
+def _first_match(phrases: List[str], vocabulary: List[str]) -> Optional[str]:
+    lookup = _lookup(vocabulary)
     for phrase in phrases:
         if phrase in lookup:
             return lookup[phrase]
     return None
 
 
+def _all_matches(phrases: List[str], vocabulary: List[str]) -> List[str]:
+    lookup = _lookup(vocabulary)
+    found = []
+    for phrase in phrases:
+        if phrase in lookup and lookup[phrase] not in found:
+            found.append(lookup[phrase])
+    return found
+
+
+def canonical_mood(mood: Optional[str]) -> Optional[str]:
+    """Maps an everyday mood word to the mood the scorer knows ('relaxing' -> 'relaxed')."""
+    if mood is None:
+        return None
+    return MOOD_SYNONYMS.get(normalize_label(mood), mood)
+
+
 def parse_question(question: str, songs: List[Dict]) -> Tuple[Dict, Dict[str, bool]]:
     """
     Turns a free-text question into a taste profile with keyword rules.
     Returns (prefs, inferred). A detail the question doesn't give is None, so
-    it isn't scored. Deterministic: same input, same output.
+    it isn't scored. Negated words ("not sad") are ignored here; see
+    find_exclusions. Deterministic: same input, same output.
     """
-    phrases = _phrases(question)
-    genres = sorted({s["genre"] for s in songs}) + sorted(g for members in GENRE_FAMILIES.values() for g in members)
-    moods = sorted({s["mood"] for s in songs}) + sorted(m for members in MOOD_FAMILIES.values() for m in members)
+    wanted, _ = _split_by_negation(question)
+    phrases = _phrases(wanted)
+    genres, moods = _vocabularies(songs)
 
     genre = _first_match(phrases, genres)
-    mood = _first_match(phrases, moods)
+    mood = canonical_mood(_first_match(phrases, moods))
 
     energy = None
     explicit = re.search(r"energy\D{0,10}(0?\.\d+|1(?:\.0+)?)\b", question.lower())
@@ -136,6 +255,39 @@ def parse_question(question: str, songs: List[Dict]) -> Tuple[Dict, Dict[str, bo
     inferred = {"genre": genre is not None, "mood": mood is not None, "energy": energy is not None}
     prefs = {"genre": genre, "mood": mood, "energy": energy}
     return prefs, inferred
+
+
+def find_exclusions(question: str, songs: List[Dict]) -> Dict[str, List[str]]:
+    """Genres and moods the question says to avoid, e.g. 'anything but pop' -> {'genre': ['pop'], ...}."""
+    _, negated = _split_by_negation(question)
+    phrases = _phrases(negated)
+    genres, moods = _vocabularies(songs)
+    return {
+        "genre": _all_matches(phrases, genres),
+        "mood": list(dict.fromkeys(canonical_mood(m) for m in _all_matches(phrases, moods))),
+    }
+
+
+def excluded_by(song: Dict, exclusions: Dict[str, List[str]], songs: List[Dict]) -> Optional[str]:
+    """
+    Returns why a song is excluded, or None. A catalog label excludes itself
+    (and, for genres, names containing it: "pop" also excludes "indie pop").
+    A broader word that isn't a catalog label ("sad", "electronic") excludes
+    its whole family.
+    """
+    for kind, families in (("genre", GENRE_FAMILIES), ("mood", MOOD_FAMILIES)):
+        catalog = {normalize_label(s[kind]) for s in songs}
+        value = normalize_label(song[kind])
+        for word in exclusions.get(kind, []):
+            label = normalize_label(word)
+            if label in catalog:
+                hit = value == label or (kind == "genre" and len(label) >= 3 and label in value)
+            else:
+                family = _family_of(label, families)
+                hit = family is not None and family == _family_of(value, families)
+            if hit:
+                return f"{kind} {song[kind]} (asked to avoid {word})"
+    return None
 
 
 # ------------------------------------------------------------------ answering
@@ -165,7 +317,14 @@ def _has_credentials() -> bool:
     return bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
 
 
-def _call_claude(client, model: str, question: str, context: str):
+def describe_exclusions(exclusions: Dict[str, List[str]]) -> str:
+    """'genre pop; mood sad' style summary, or '' when nothing is excluded."""
+    return "; ".join(f"{kind} {', '.join(words)}" for kind, words in exclusions.items() if words)
+
+
+def _call_claude(client, model: str, question: str, context: str, avoid: str = ""):
+    note = (f"<avoid>\nThe user asked to avoid: {avoid}. Songs like that were already removed.\n</avoid>\n\n"
+            if avoid else "")
     return client.beta.messages.create(
         model=model,
         max_tokens=4000,
@@ -176,7 +335,7 @@ def _call_claude(client, model: str, question: str, context: str):
         fallbacks="default",
         messages=[{
             "role": "user",
-            "content": f"<retrieved_songs>\n{context}\n</retrieved_songs>\n\n<question>\n{question}\n</question>",
+            "content": f"<retrieved_songs>\n{context}\n</retrieved_songs>\n\n{note}<question>\n{question}\n</question>",
         }],
     )
 
@@ -203,23 +362,37 @@ def answer_question(
         songs = load_songs(csv_path)
 
     parsed, inferred = parse_question(question, songs)
-    final_prefs = validate_prefs({**parsed, **(prefs or {})})
-    logger.info("question chars=%d parsed=%s inferred=%s final_prefs=%s",
-                len(question), parsed, inferred, final_prefs)
+    overrides = dict(prefs or {})
+    if overrides.get("mood") is not None:  # --mood relaxing works too
+        overrides["mood"] = canonical_mood(str(overrides["mood"]).strip())
+    final_prefs = validate_prefs({**parsed, **overrides})
+    exclusions = find_exclusions(question, songs)
+    avoid = describe_exclusions(exclusions)
+    logger.info("question chars=%d parsed=%s inferred=%s final_prefs=%s exclusions=%s",
+                len(question), parsed, inferred, final_prefs, exclusions)
 
     # Guardrail: with no genre, mood, or energy, every song would score 0 and
     # the "matches" would just be the first rows of the CSV. Ask instead.
     if all(value is None for value in final_prefs.values()):
         logger.warning("no genre, mood, or energy found; asking the user to clarify")
+        lead = (f"I'll avoid {avoid.replace(';', ' and')}, but I couldn't tell what you do want."
+                if avoid else "I couldn't tell what kind of song you want.")
         return RagResult(
-            "I couldn't tell what kind of song you want. Try naming a genre (like lofi or rock), "
+            lead + " Try naming a genre (like lofi or rock), "
             "a mood (like happy or sad), or an energy level (like calm or high energy).",
             "fallback", final_prefs, [], "no genre, mood, or energy in the question",
+            excluded=exclusions,
         )
 
     # Retrieve
     top = max_score(final_prefs)
-    ranked = recommend_songs(final_prefs, songs, k=k)
+    # Negation: remove songs the question said to avoid before ranking.
+    reasons = {song["id"]: excluded_by(song, exclusions, songs) for song in songs}
+    candidates = [song for song in songs if not reasons[song["id"]]]
+    if len(candidates) < len(songs):
+        logger.info("excluded %d songs: %s", len(songs) - len(candidates),
+                    [f"{song['title']}: {reasons[song['id']]}" for song in songs if reasons[song["id"]]])
+    ranked = recommend_songs(final_prefs, candidates, k=k)
     hits = [hit for hit in ranked if hit[1] >= MIN_SCORE]
     if len(hits) < len(ranked):
         logger.info("dropped %d songs scoring 0: %s", len(ranked) - len(hits),
@@ -232,7 +405,8 @@ def answer_question(
         # Offline mode is a choice, not a problem, so it isn't a warning.
         log = logger.info if reason == "offline mode" else logger.warning
         log("using fallback answer: %s", reason)
-        return RagResult(fallback_answer(hits, top), "fallback", final_prefs, retrieved, reason, warnings or [])
+        return RagResult(fallback_answer(hits, top), "fallback", final_prefs, retrieved, reason, warnings or [],
+                         excluded=exclusions)
 
     # Guardrail: nothing in the catalog matches, so don't ask Claude to pick from nothing.
     if not hits:
@@ -250,7 +424,7 @@ def answer_question(
     model = os.environ.get("RAG_MODEL", DEFAULT_MODEL)
     started = time.perf_counter()
     try:
-        response = _call_claude(client, model, question, build_context(hits, top))
+        response = _call_claude(client, model, question, build_context(hits, top), avoid)
     except anthropic.AnthropicError as exc:
         logger.error("Claude request failed: %s: %s", type(exc).__name__, exc)
         return fallback(f"API error ({type(exc).__name__})")
@@ -279,7 +453,7 @@ def answer_question(
                         [f"Claude mentioned unretrieved songs: {', '.join(ungrounded)}"])
 
     logger.info("grounding check passed")
-    return RagResult(text, "claude", final_prefs, retrieved, None, warnings)
+    return RagResult(text, "claude", final_prefs, retrieved, None, warnings, excluded=exclusions)
 
 
 def setup_logging(log_path: str = "logs/rag.log", verbose: bool = False) -> None:

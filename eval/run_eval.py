@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.rag import MIN_SCORE, parse_question  # noqa: E402
+from src.rag import MIN_SCORE, excluded_by, find_exclusions, parse_question  # noqa: E402
 from src.recommender import load_songs, normalize_label, recommend_songs  # noqa: E402
 
 BANDS = {"low": (0.0, 0.45), "mid": (0.4, 0.7), "high": (0.65, 1.0)}
@@ -61,6 +61,11 @@ CASES = [
      {"Library Rain", "Midnight Coding", "Spacewalk Thoughts"}),
     ("tricky", "HAPPY POP!!!", "pop", "happy", None, {"Sunrise City", "Rooftop Lights"}),
     ("tricky", "polka music", None, None, None, set()),  # not in the catalog: nothing is correct
+    ("negation", "not sad, something happy", None, "happy", None, {"Sunrise City", "Rooftop Lights"}),
+    ("negation", "no pop, I want something happy", None, "happy", None,
+     {"Fiesta de Luna", "Island Hours", "Barn Dance Revival", "Neon Euphoria"}),
+    ("negation", "chill music but not lofi", None, "chill", None, {"Spacewalk Thoughts"}),
+    ("negation", "rock, nothing aggressive", "rock", None, None, {"Storm Runner"}),
 ]
 
 
@@ -99,10 +104,13 @@ def main():
         stats["cases_parsed"] += all_fields
 
         # A question with no usable details gets a clarifying question, not songs.
+        exclusions = find_exclusions(q, songs)
+        candidates = [s for s in songs if not excluded_by(s, exclusions, songs)]
+
         def ranked(prefs):
             if all(v is None for v in prefs.values()):
                 return ["(asks to clarify)"]
-            hits = [s["title"] for s, sc, _ in recommend_songs(prefs, songs, k=5) if sc >= MIN_SCORE]
+            hits = [s["title"] for s, sc, _ in recommend_songs(prefs, candidates, k=5) if sc >= MIN_SCORE]
             return hits or ["(no matches)"]
 
         top = ranked(parsed)

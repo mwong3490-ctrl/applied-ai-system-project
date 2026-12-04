@@ -106,6 +106,9 @@ def print_answer(question: str, result) -> None:
     print("=" * WIDTH)
     print(f" Question: {question}")
     print(f" Profile:  {describe_profile(prefs)}")
+    avoid = "; ".join(f"{kind} {', '.join(words)}" for kind, words in result.excluded.items() if words)
+    if avoid:
+        print(f" Avoiding: {avoid}")
     if result.retrieved:
         print(" Retrieved: " + ", ".join(f"{r['title']} ({r['score']:.2f})" for r in result.retrieved))
     print("-" * WIDTH)
