@@ -66,8 +66,8 @@ def test_unstated_genre_does_not_favor_pop():
     # Before: genre defaulted to pop, so happy pop Sunrise City beat the blues song.
     result = answer_question("something sad", songs=SONGS, offline=True)
     assert result.prefs["genre"] is None
-    # The three sad-family songs tie at the top; pop songs no longer get free points.
-    assert {r["title"] for r in result.retrieved[:3]} == {"Night Drive Loop", "Porch Light Letters", "Rainwater Blues"}
+    # The three sad-family songs tie; the least positive-sounding one wins the tie.
+    assert [r["title"] for r in result.retrieved[:3]] == ["Rainwater Blues", "Night Drive Loop", "Porch Light Letters"]
     assert "Sunrise City" not in [r["title"] for r in result.retrieved[:3]]
     assert "/1.00" in result.answer  # scored out of mood points only
 

@@ -39,6 +39,18 @@ MOOD_FAMILIES = {
     "romantic": ["romantic", "loving", "sensual"],
 }
 
+# Breaking ties: when songs have the same score, the one whose sound best fits
+# the requested mood comes first. Each mood family maps to the audio feature
+# that defines it and which direction is better (+1 higher, -1 lower).
+# Romantic has no clear signal, so its ties (and ties with no mood given)
+# keep catalog order.
+MOOD_SIGNATURES = {
+    "happy": ("valence", +1),        # more positive-sounding
+    "sad": ("valence", -1),          # less positive-sounding
+    "calm": ("acousticness", +1),    # more acoustic
+    "intense": ("energy", +1),       # more energetic
+}
+
 @dataclass
 class Song:
     """
@@ -88,11 +100,10 @@ class Recommender:
         """Returns the top k songs for the user, ranked from highest to lowest score."""
         prefs = validate_prefs(self._user_prefs(user))
         validate_k(k)
-        # Highest score first; ties keep their original order (sorted is stable).
+        # Highest score first; ties broken by mood fit, then catalog order.
         ranked = sorted(
             self.songs,
-            key=lambda song: score_song(prefs, asdict(song))[0],
-            reverse=True,
+            key=lambda song: ranking_key(prefs, asdict(song), score_song(prefs, asdict(song))[0]),
         )
         return ranked[:k]
 
@@ -293,6 +304,29 @@ def explain_song(user_prefs: Dict, song: Dict) -> str:
     return sentence[0].upper() + sentence[1:]
 
 
+def tie_break_value(user_prefs: Dict, song: Dict) -> float:
+    """
+    How well a song's sound fits the requested mood, used only to order songs
+    with equal scores. Smaller sorts first. 0.0 when there is no signal.
+    """
+    mood = user_prefs.get("mood")
+    if mood is None:
+        return 0.0
+    signature = MOOD_SIGNATURES.get(_family_of(normalize_label(mood), MOOD_FAMILIES))
+    if signature is None:
+        return 0.0
+    feature, direction = signature
+    value = song.get(feature)
+    if value is None:
+        return 0.0
+    return -direction * float(value)
+
+
+def ranking_key(user_prefs: Dict, song: Dict, score: float) -> Tuple[float, float]:
+    """Sort key: highest score first, then best mood fit. Rounding absorbs float noise."""
+    return (-round(score, 6), tie_break_value(user_prefs, song))
+
+
 def recommend_songs(user_prefs: Dict, songs: List[Dict], k: int = 5) -> List[Tuple[Dict, float, str]]:
     """
     Functional implementation of the recommendation logic.
@@ -304,5 +338,5 @@ def recommend_songs(user_prefs: Dict, songs: List[Dict], k: int = 5) -> List[Tup
         (song, score_song(prefs, song)[0], explain_song(prefs, song))
         for song in songs
     ]
-    # Highest score first; ties keep their original CSV order (sorted is stable).
-    return sorted(scored, key=lambda item: item[1], reverse=True)[:k]
+    # Highest score first; ties broken by mood fit, then CSV order (sorted is stable).
+    return sorted(scored, key=lambda item: ranking_key(prefs, item[0], item[1]))[:k]

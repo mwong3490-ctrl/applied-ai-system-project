@@ -175,3 +175,44 @@ def test_explanation_skips_missing_details():
 def test_max_score_counts_only_given_details():
     assert max_score({"genre": "pop", "mood": "happy", "energy": 0.5}) == 4.5
     assert max_score({"genre": None, "mood": "sad", "energy": None}) == 1.0
+
+
+# --- breaking ties --------------------------------------------------------------
+
+def _tied_songs():
+    # All three are "similar" to sad (0.5 points each), in this CSV order.
+    return [
+        {"id": 1, "title": "Moody", "artist": "a", "genre": "synthwave", "mood": "moody", "energy": 0.7, "valence": 0.5, "acousticness": 0.2},
+        {"id": 2, "title": "Nostalgic", "artist": "b", "genre": "country", "mood": "nostalgic", "energy": 0.5, "valence": 0.6, "acousticness": 0.7},
+        {"id": 3, "title": "Melancholic", "artist": "c", "genre": "blues", "mood": "melancholic", "energy": 0.4, "valence": 0.2, "acousticness": 0.7},
+    ]
+
+
+def test_sad_ties_put_least_positive_song_first():
+    ranked = recommend_songs({"genre": None, "mood": "sad", "energy": None}, _tied_songs(), k=3)
+    assert [s["title"] for s, _, _ in ranked] == ["Melancholic", "Moody", "Nostalgic"]
+    assert len({score for _, score, _ in ranked}) == 1  # scores are unchanged, only the order
+
+
+def test_happy_ties_put_most_positive_song_first():
+    songs = [dict(s, mood="playful") for s in _tied_songs()]
+    ranked = recommend_songs({"genre": None, "mood": "happy", "energy": None}, songs, k=3)
+    assert [s["title"] for s, _, _ in ranked] == ["Nostalgic", "Moody", "Melancholic"]
+
+
+def test_tie_break_never_beats_a_higher_score():
+    songs = _tied_songs()
+    songs[0]["mood"] = "sad"  # exact match now scores 1.0, despite its higher valence
+    ranked = recommend_songs({"genre": None, "mood": "sad", "energy": None}, songs, k=1)
+    assert ranked[0][0]["title"] == "Moody"
+
+
+def test_ties_without_a_mood_keep_catalog_order():
+    songs = [dict(s, genre="lofi") for s in _tied_songs()]
+    ranked = recommend_songs({"genre": "lofi", "mood": None, "energy": None}, songs, k=3)
+    assert [s["title"] for s, _, _ in ranked] == ["Moody", "Nostalgic", "Melancholic"]
+
+
+def test_tie_break_handles_songs_without_audio_features():
+    songs = [{"id": 1, "title": "Bare", "artist": "a", "genre": "pop", "mood": "happy", "energy": 0.5}]
+    assert recommend_songs({"genre": None, "mood": "happy", "energy": None}, songs, k=1)[0][0]["title"] == "Bare"
