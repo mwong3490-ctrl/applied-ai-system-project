@@ -148,10 +148,10 @@ What I learned:
 - Testing with a "perfect" profile showed whether errors came from reading the question or from picking songs, which made problems much easier to find.
 - The test labels were written while building the program, so the results may be a bit optimistic. Questions written by someone else would be a fairer test.
 
-Reflection: This project about how creative usage of AI can help solve problems at a much faster pace with less time and effort spent, as the Claude integration would've been very difficult to put in without AI assistance
+Reflection: This project shows how creative usage of AI can help solve problems at a much faster pace with less time and effort spent, as the Claude integration would've been very difficult to put in without AI assistance
 
 Portfolio:
 
 Code: https://github.com/mwong3490-ctrl/applied-ai-system-project
 
-What this project says about me as an AI engineer: I care about AI that can be trusted, not just AI that works. Instead of letting Claude answer freely, I made the program find the songs first and only let Claude explain them, with checks and fallbacks for when Claude is wrong or unavailable. I measured accuracy with real test questions instead of guessing, and the results changed my plans: the biggest problems came from my own rules, not the AI, and fixing them raised accuracy from 84% to 94%. I also wrote down the system's limits and biases honestly, because knowing where an AI fails matters as much as knowing where it works.
+What this project says about me as an AI engineer: I care about AI that can be trusted, not just AI that works. Instead of letting Claude answer freely, I made the program find the songs first and only let Claude explain them, with checks and fallbacks for when Claude is wrong or unavailable. I measured accuracy with real test questions instead of guessing, and the results changed my plans: the biggest problems came from my own rules, not the AI, and fixing them raised accuracy from 84% to 94%. I also wrote down the system's limits and biases honestly, because knowing where AI falls short is as important as knowing when it is working.
